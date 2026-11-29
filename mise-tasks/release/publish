@@ -15,7 +15,7 @@ require_publish_env
 [[ $(jq -r .version "$manifest") == "$version" ]] || die "$manifest isn't at version $version"
 
 out=dist/$tag
-xpi=reveal-article-$version.xpi
+xpi=reveal-article.xpi
 mkdir -p "$out"
 
 if [[ -f $out/$xpi ]]; then
