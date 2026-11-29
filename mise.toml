@@ -1,0 +1,19 @@
+[tools]
+"npm:web-ext" = "10.8.0"
+
+[env]
+# web-ext reads every option from WEB_EXT_* env vars.
+WEB_EXT_SOURCE_DIR = "{{config_root}}/src"
+WEB_EXT_ARTIFACTS_DIR = "{{config_root}}/dist"
+
+[tasks.dev]
+description = "Run Firefox with the extension loaded, reloading on change"
+run = "web-ext run --start-url https://elpais.com"
+
+[tasks.lint]
+description = "Lint the extension with Mozilla's addons-linter"
+run = "web-ext lint --self-hosted"
+
+[tasks.build]
+description = "Package an unsigned .zip into dist/ for local testing"
+run = "web-ext build --overwrite-dest"

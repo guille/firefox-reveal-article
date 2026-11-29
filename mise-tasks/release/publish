@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+#MISE description="Sign a tagged release with AMO, push it and create the GitHub release (resumable)"
+#USAGE arg "[tag]" help="Tag to publish, e.g. v1.2.0. Defaults to the tag on HEAD"
+set -euo pipefail
+source "$(dirname "$0")/_lib.sh"
+
+tag=${usage_tag:-$(git describe --exact-match --tags --match 'v*' HEAD 2>/dev/null)} ||
+  die "HEAD isn't tagged; pass a tag"
+version=${tag#v}
+
+require_clean_master
+require_publish_env
+[[ $(git rev-parse "HEAD^{commit}") == $(git rev-parse "$tag^{commit}" 2>/dev/null) ]] ||
+  die "HEAD isn't at $tag; the signed build must match the tag"
+[[ $(jq -r .version "$manifest") == "$version" ]] || die "$manifest isn't at version $version"
+
+out=dist/$tag
+xpi=reveal-article-$version.xpi
+mkdir -p "$out"
+
+if [[ -f $out/$xpi ]]; then
+  ok "already signed: $out/$xpi"
+else
+  step "signing with AMO (unlisted); usually takes a minute or two"
+  rm -rf "$out/signing"
+  web-ext sign --channel unlisted --artifacts-dir "$out/signing" ||
+    die "signing failed"
+  mv "$out"/signing/*.xpi "$out/$xpi"
+  rmdir "$out/signing"
+  ok "signed: $out/$xpi"
+fi
+
+repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
+jq -n \
+  --arg id "$(jq -r .browser_specific_settings.gecko.id "$manifest")" \
+  --arg version "$version" \
+  --arg link "https://github.com/$repo/releases/download/$tag/$xpi" \
+  --arg hash "sha256:$(sha256sum "$out/$xpi" | cut -d' ' -f1)" \
+  '{addons: {($id): {updates: [{version: $version, update_link: $link, update_hash: $hash}]}}}' \
+  >"$out/updates.json"
+ok "wrote $out/updates.json"
+
+step "pushing $branch and $tag"
+git push --quiet --atomic origin "$branch" "$tag"
+ok "pushed"
+
+if gh release view "$tag" >/dev/null 2>&1; then
+  gh release upload "$tag" "$out/$xpi" "$out/updates.json" --clobber
+else
+  gh release create "$tag" "$out/$xpi" "$out/updates.json" \
+    --verify-tag --notes-from-tag --title "$tag" --latest >/dev/null
+fi
+ok "released: ${bold}https://github.com/$repo/releases/tag/$tag${reset}"
