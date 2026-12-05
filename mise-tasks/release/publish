@@ -1,38 +1,87 @@
 #!/usr/bin/env bash
 #MISE description="Sign a tagged release with AMO, push it and create the GitHub release (resumable)"
-#USAGE arg "[tag]" help="Tag to publish, e.g. v1.2.0. Defaults to the tag on HEAD"
+#USAGE arg "[tag]" help="Tag to publish, e.g. v1.2.0. Defaults to the latest tag"
 set -euo pipefail
 source "$(dirname "$0")/_lib.sh"
 
-tag=${usage_tag:-$(git describe --exact-match --tags --match 'v*' HEAD 2>/dev/null)} ||
-  die "HEAD isn't tagged; pass a tag"
+tag=${usage_tag:-$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null)} ||
+  die "no release tag found; pass one"
 version=${tag#v}
 
 require_clean_master
 require_publish_env
-[[ $(git rev-parse "HEAD^{commit}") == $(git rev-parse "$tag^{commit}" 2>/dev/null) ]] ||
-  die "HEAD isn't at $tag; the signed build must match the tag"
-[[ $(jq -r .version "$manifest") == "$version" ]] || die "$manifest isn't at version $version"
+git merge-base --is-ancestor "$tag" HEAD 2>/dev/null || die "$tag isn't on $branch"
+[[ $(git show "$tag:$manifest" | jq -r .version) == "$version" ]] || die "$manifest isn't at version $version in $tag"
 
 out=dist/$tag
 xpi=reveal-article.xpi
+addon_id=$(git show "$tag:$manifest" | jq -r .browser_specific_settings.gecko.id)
+amo_version_url="https://addons.mozilla.org/api/v5/addons/addon/$addon_id/versions/$tag/"
 mkdir -p "$out"
+
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+amo_curl() {
+  local header payload sig now
+  now=$(date +%s)
+  header=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)
+  payload=$(jq -cn --arg iss "$WEB_EXT_API_KEY" --arg jti "$(openssl rand -hex 16)" --argjson iat "$now" \
+    '{iss: $iss, jti: $jti, iat: $iat, exp: ($iat + 60)}' | b64url)
+  sig=$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -hmac "$WEB_EXT_API_SECRET" -binary | b64url)
+  curl -sSL --retry 3 -H "Authorization: JWT $header.$payload.$sig" "$@"
+}
+
+# Prints the AMO version's JSON, or nothing if it hasn't been submitted yet.
+amo_version() {
+  local res code
+  res=$(amo_curl -w '\n%{http_code}' "$amo_version_url") || die "AMO API request failed"
+  code=${res##*$'\n'}
+  case $code in
+    200) echo "${res%$'\n'*}" ;;
+    404) ;;
+    *) die "AMO API returned $code: ${res%$'\n'*}" ;;
+  esac
+}
 
 if [[ -f $out/$xpi ]]; then
   ok "already signed: $out/$xpi"
 else
-  step "signing with AMO (unlisted); usually takes a minute or two"
-  rm -rf "$out/signing"
-  web-ext sign --channel unlisted --artifacts-dir "$out/signing" ||
-    die "signing failed"
-  mv "$out"/signing/*.xpi "$out/$xpi"
-  rmdir "$out/signing"
+  if [[ -z $(amo_version) ]]; then
+    step "submitting to AMO (unlisted)"
+    rm -rf "$out/signing"
+    mkdir -p "$out/signing"
+    # Sign the tag's tree, not the working copy, so tooling fixes can land after tagging.
+    git archive "$tag" "$(dirname "$manifest")" | tar -x -C "$out/signing"
+    web-ext sign --channel unlisted --approval-timeout 0 \
+      --source-dir "$out/signing/$(dirname "$manifest")" --artifacts-dir "$out/signing/dist" ||
+      die "submitting to AMO failed"
+    rm -rf "$out/signing"
+  else
+    ok "already submitted to AMO"
+  fi
+
+  step "waiting for AMO to sign $tag; usually takes a minute or two"
+  deadline=$((SECONDS + 900))
+  while :; do
+    file=$(amo_version | jq -c .file)
+    case $(jq -r .status <<<"$file") in
+      public) break ;;
+      disabled) die "AMO rejected $tag; see https://addons.mozilla.org/developers/addon/$addon_id/versions" ;;
+    esac
+    ((SECONDS < deadline)) || die "AMO hasn't signed $tag yet; rerun later, it picks up where it left off"
+    sleep 15
+  done
+
+  amo_curl -f -o "$out/$xpi.part" "$(jq -r .url <<<"$file")" || die "downloading the signed xpi failed"
+  [[ sha256:$(sha256sum "$out/$xpi.part" | cut -d' ' -f1) == $(jq -r .hash <<<"$file") ]] ||
+    die "downloaded xpi doesn't match AMO's hash"
+  mv "$out/$xpi.part" "$out/$xpi"
   ok "signed: $out/$xpi"
 fi
 
 repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
 jq -n \
-  --arg id "$(jq -r .browser_specific_settings.gecko.id "$manifest")" \
+  --arg id "$addon_id" \
   --arg version "$version" \
   --arg link "https://github.com/$repo/releases/download/$tag/$xpi" \
   --arg hash "sha256:$(sha256sum "$out/$xpi" | cut -d' ' -f1)" \
