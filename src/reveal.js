@@ -40,6 +40,49 @@
       },
     },
 
+    {
+      sites: ["spectator.com"],
+      run() {
+        const article = document.querySelector(".article-inline-paywall");
+        if (!article) return false;
+
+        // Spectator's own "dismiss offer" handler does the same cleanup:
+        // drop the gradient overlay and undo the clipping.
+        document.querySelectorAll(".reggradient").forEach((el) => el.remove());
+        article.style.maxHeight = "none";
+        article.style.overflow = "visible";
+        document
+          .querySelector(".entry-content")
+          ?.style.setProperty("overflow-y", "visible");
+
+        // Inline blocks hidden while the paywall is up.
+        for (const sel of [
+          ".insert__most-popular-extended",
+          ".wp-block-pullquote.alignright",
+          ".wp-block-pullquote",
+          "#midcontent1",
+          ".magazine-cover-preview",
+          ".cartoon-block",
+          ".article__extended-width-image-block",
+        ]) {
+          document.querySelectorAll(sel).forEach((el) => {
+            el.style.display = "block";
+          });
+        }
+
+        // Reveal the gated span and remove any piano/zephr wall containers.
+        document.querySelectorAll(".paywalled-content").forEach((el) => {
+          el.hidden = false;
+          el.style.display = "block";
+        });
+        document
+          .querySelectorAll(".paywall, .regwall, #piano-offer, .tp-container")
+          .forEach((el) => el.remove());
+
+        return true;
+      },
+    },
+
     // Add more sites here, e.g.:
     // {
     //   sites: ["example.com", "other.example.com"],
